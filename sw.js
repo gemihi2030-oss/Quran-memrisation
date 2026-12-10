@@ -1,5 +1,9 @@
-// عامل الخدمة: يجعل التطبيق يعمل دون إنترنت
-const CACHE = "quran-mem-v2.17.3";
+// عامل الخدمة: يجعل التطبيق يعمل كتطبيق حقيقي دون إنترنت
+// «من الجهاز أولاً»: يُفتح التطبيق دائماً فوراً من ملفاته المحفوظة في الهاتف (حتى مع شبكة ضعيفة لا تجيب)،
+// والنسخة الجديدة تُنزَّل في الخلفية عند توفر الإنترنت ثم تُطبَّق عند العودة إلى التطبيق.
+const CACHE = "quran-mem-v2.18.0"; // ملفات هذه النسخة (تُحذف القديمة بعد التحديث)
+const RUNTIME = "quran-mem-runtime"; // الخطوط: تبقى بين النسخ
+const FONTS_CSS = "https://fonts.googleapis.com/css2?family=Amiri+Quran&family=Tajawal:wght@400;500;700;800&display=swap";
 const ASSETS = [
   "./", "index.html", "css/style.css", "manifest.webmanifest",
   "icons/icon.svg", "icons/icon-192.png", "icons/icon-512.png",
@@ -11,11 +15,43 @@ const ASSETS = [
   "js/habits.js", "js/views/habits.js", "js/views/duas.js",
 ];
 
+// طلب شبكة بمهلة: الشبكة الضعيفة قد لا تجيب أبداً
+function fetchWithin(req, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("timeout")), ms);
+    fetch(req).then(
+      res => {
+        clearTimeout(timer);
+        resolve(res);
+      },
+      err => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+// الخطوط (ومنها خط المصحف) تُحفظ مرة واحدة لتعمل دون إنترنت — محاولة لا تمنع التثبيت إن فشلت
+async function precacheFonts() {
+  try {
+    const rt = await caches.open(RUNTIME);
+    if (await rt.match(FONTS_CSS)) return;
+    const res = await fetchWithin(FONTS_CSS, 15000);
+    if (!res.ok) return;
+    const css = await res.clone().text();
+    await rt.put(FONTS_CSS, res);
+    const urls = [...css.matchAll(/url\((https:[^)]+)\)/g)].map(m => m[1]);
+    await Promise.all(urls.map(u => fetchWithin(u, 20000).then(r => (r.ok ? rt.put(u, r) : null)).catch(() => null)));
+  } catch {}
+}
+
 self.addEventListener("install", e => {
   // cache: "reload" يتجاوز ذاكرة المتصفح المؤقتة، حتى لا تُخزَّن ملفات من نسخة قديمة مع ملفات النسخة الجديدة
   e.waitUntil(
     caches.open(CACHE)
       .then(c => c.addAll(ASSETS.map(u => new Request(u, { cache: "reload" }))))
+      .then(() => precacheFonts())
       .then(() => self.skipWaiting())
   );
 });
@@ -23,29 +59,60 @@ self.addEventListener("install", e => {
 self.addEventListener("activate", e => {
   e.waitUntil(
     caches.keys()
-      .then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k))))
+      .then(keys => Promise.all(keys.filter(k => k !== CACHE && k !== RUNTIME).map(k => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
 
-// الشبكة أولاً (للحصول على آخر نسخة)، ثم النسخة المخزنة عند انقطاع الإنترنت
-// نصوص الآيات لا تمر من هنا: تُخزَّن في IndexedDB
 self.addEventListener("fetch", e => {
-  const url = new URL(e.request.url);
-  if (e.request.method !== "GET" || url.hostname === "api.alquran.cloud") return;
-  const cacheable = url.origin === location.origin || url.hostname.endsWith("gstatic.com") || url.hostname.endsWith("googleapis.com");
-  if (!cacheable) return;
-  // ملفات التطبيق: نتحقق دائماً من الخادم (no-cache) فلا تختلط ملفات نسختين بعد أي تحديث
-  const sameOrigin = url.origin === location.origin;
-  e.respondWith(
-    fetch(sameOrigin ? new Request(e.request, { cache: "no-cache" }) : e.request)
-      .then(res => {
-        if (res.ok) {
-          const copy = res.clone();
-          caches.open(CACHE).then(c => c.put(e.request, copy));
-        }
-        return res;
-      })
-      .catch(() => caches.match(e.request, { ignoreSearch: true }))
-  );
+  const req = e.request;
+  if (req.method !== "GET") return;
+  const url = new URL(req.url);
+  // نصوص الآيات لا تمر من هنا: يحفظها التطبيق نفسه في قاعدة بياناته
+  if (url.hostname === "api.alquran.cloud") return;
+
+  if (url.origin === location.origin) {
+    e.respondWith(appFile(req));
+    return;
+  }
+  if (url.hostname.endsWith("googleapis.com") || url.hostname.endsWith("gstatic.com")) {
+    e.respondWith(fontFile(req));
+  }
 });
+
+// ملفات التطبيق: من هذه النسخة المحفوظة فوراً، والشبكة فقط لما ليس محفوظاً
+async function appFile(req) {
+  const cache = await caches.open(CACHE);
+  // فتح التطبيق (أي رابط داخله، مع # أو بدونه) ← الصفحة الرئيسية المحفوظة
+  if (req.mode === "navigate") {
+    const shell = (await cache.match("./")) || (await cache.match("index.html"));
+    if (shell) return shell;
+  } else if (req.cache !== "reload") {
+    const hit = await cache.match(req, { ignoreSearch: true });
+    if (hit) return hit;
+  }
+  // غير محفوظ (أو طلب إصلاح صريح): من الشبكة بمهلة، مع الرجوع إلى المحفوظ
+  try {
+    const res = await fetchWithin(new Request(req, { cache: "no-cache" }), 8000);
+    if (res.ok && req.mode !== "navigate") cache.put(req, res.clone());
+    return res;
+  } catch {
+    const hit = (await cache.match(req, { ignoreSearch: true })) || (req.mode === "navigate" ? await cache.match("./") : null);
+    return hit || new Response("", { status: 504, statusText: "offline" });
+  }
+}
+
+// الخطوط: من المحفوظ دائماً، وإلا من الشبكة بمهلة قصيرة (حتى لا تتوقف الصفحة بانتظار خط)
+async function fontFile(req) {
+  const rt = await caches.open(RUNTIME);
+  const hit = await rt.match(req, { ignoreVary: true, ignoreSearch: false });
+  if (hit) return hit;
+  try {
+    const res = await fetchWithin(req, 4000);
+    if (res.ok || res.type === "opaque") rt.put(req, res.clone());
+    return res;
+  } catch {
+    const isCss = new URL(req.url).hostname.endsWith("googleapis.com");
+    return new Response("", { status: 200, headers: { "Content-Type": isCss ? "text/css" : "font/woff2" } });
+  }
+}
